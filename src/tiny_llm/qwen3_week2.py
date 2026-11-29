@@ -186,7 +186,9 @@ class Qwen3MultiHeadAttention:
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
-        keys, values, _, mask = cache.update_and_fetch(k, v, mask=mask)
+        keys, values, _, mask = cache.update_and_fetch(
+            k, v, mask_length=L, mask=mask
+        )
         if self.use_tiled_prefill_attention and self._can_use_tiled_prefill(
             q, keys, values, mask
         ):
@@ -309,7 +311,7 @@ class Qwen3TransformerBlock:
     def __call__(
         self,
         x: torch.Tensor,
-        offset: int,
+        offset: int | list[int] | torch.Tensor,
         cache: TinyKvCache,
         mask: torch.Tensor | str | None = None,
     ) -> torch.Tensor:
@@ -411,14 +413,15 @@ class Qwen3ModelWeek2:
     def __call__(
         self,
         inputs: torch.Tensor,
-        offset: int,
+        offset: int | list[int] | torch.Tensor,
         cache: list[TinyKvCache],
         logits_to_keep: int | None = None,
     ) -> torch.Tensor:
         x = self.embedding(inputs)
-        for c in cache:
-            if c.offset != offset:
-                raise ValueError("offset not match")
+        if isinstance(offset, int):
+            for c in cache:
+                if hasattr(c, "offset") and c.offset != offset:
+                    raise ValueError("offset not match")
         for i in range(0, len(cache)):
             layer = self.layers_inner[i]
             c = cache[i]

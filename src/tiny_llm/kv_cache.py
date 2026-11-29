@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .attention import causal_mask
+
 if TYPE_CHECKING:
     from .paged_kv_cache import PagedKvMetadata
 
@@ -48,36 +50,6 @@ class TinyKvCache(ABC):
         pass
 
     def rewind(self, n: int):
-        pass
-
-
-class BatchingKvCache(TinyKvCache):
-    def __init__(self, max_active_requests: int, max_seq_len: int | None = None):
-        self.max_active_requests = max_active_requests
-        self.max_seq_len = max_seq_len
-
-    def update_and_fetch(
-        self,
-        keys: torch.Tensor,
-        values: torch.Tensor,
-        mask_length: int | None = None,
-        mask: torch.Tensor | str | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | str | None]:
-        pass
-
-    def update_and_fetch_paged(
-        self,
-        keys: torch.Tensor,
-        values: torch.Tensor,
-        mask_length: int | None = None,
-        mask: torch.Tensor | str | None = None,
-    ) -> "PagedKvMetadata":
-        pass
-
-    def add_request(self, prefilled: TinyKvCache, id: int):
-        pass
-
-    def remove_request(self, id: int):
         pass
 
 
@@ -202,7 +174,49 @@ class BatchingKvCache(TinyKvCache):
         mask_length: int | None = None,
         mask: torch.Tensor | str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int | None, torch.Tensor | None]:
-        raise NotImplementedError("Week 3 Day 1: implement BatchingKvCache")
+        B, H, L_in, D = keys.shape
+        if B != self.max_active_requests:
+            raise ValueError(
+                f"Expected batch size {self.max_active_requests}, got {B}"
+            )
+        L = L_in if mask_length is None else mask_length
+
+        updated: list[tuple[int, torch.Tensor, torch.Tensor, int]] = []
+        max_s = 0
+        for i, slot_cache in enumerate(self.kv_caches):
+            if slot_cache is None:
+                continue
+            k_i, v_i, s_i, _ = slot_cache.update_and_fetch(
+                keys[i : i + 1], values[i : i + 1]
+            )
+            updated.append((i, k_i, v_i, s_i))
+            if s_i > max_s:
+                max_s = s_i
+
+        batched_keys = torch.zeros(
+            (B, H, max_s, D), dtype=keys.dtype, device=keys.device
+        )
+        batched_values = torch.zeros(
+            (B, H, max_s, D), dtype=values.dtype, device=values.device
+        )
+        batched_mask = torch.full(
+            (B, 1, L, max_s), -torch.inf, dtype=keys.dtype, device=keys.device
+        )
+
+        copied = 0
+        for i, k_i, v_i, s_i in updated:
+            start = max_s - s_i
+            batched_keys[i, :, start:max_s, :] = k_i[0]
+            batched_values[i, :, start:max_s, :] = v_i[0]
+            batched_mask[i, 0, :, start:max_s] = causal_mask(
+                L, s_i, dtype=keys.dtype
+            ).to(device=keys.device)
+            copied += k_i.nbytes + v_i.nbytes
+
+        self.HD = (H, D)
+        self.last_batch_bytes = batched_keys.nbytes + batched_values.nbytes
+        self.staging_copy_bytes += copied
+        return batched_keys, batched_values, None, batched_mask
 
     def update_and_fetch_paged(
         self,
@@ -214,7 +228,20 @@ class BatchingKvCache(TinyKvCache):
         raise NotImplementedError("Week 3 Day 3: implement paged BatchingKvCache")
 
     def add_request(self, prefilled: TinyKvCache, id: int):
-        raise NotImplementedError("Week 3 Day 1: implement add_request")
+        if id < 0 or id >= self.max_active_requests:
+            raise IndexError(f"request slot {id} out of range")
+        if self.kv_caches[id] is not None:
+            raise ValueError(f"request slot {id} is already occupied")
+        self.kv_caches[id] = prefilled
 
     def remove_request(self, id: int):
-        raise NotImplementedError("Week 3 Day 1: implement remove_request")
+        if id < 0 or id >= self.max_active_requests:
+            raise IndexError(f"request slot {id} out of range")
+        cache = self.kv_caches[id]
+        if cache is not None:
+            cache.release()
+        self.kv_caches[id] = None
+
+    def release(self):
+        for i in range(self.max_active_requests):
+            self.remove_request(i)
