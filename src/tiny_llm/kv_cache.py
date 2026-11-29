@@ -135,7 +135,8 @@ class TinyKvFullCache(TinyKvCache):
         )
 
     def materialize(self):
-        pass
+        if self.key_values is not None and self.key_values[0].is_cuda:
+            torch.cuda.synchronize(self.key_values[0].device)
 
     def reset(self):
         """Reset logical length while retaining bounded physical storage."""

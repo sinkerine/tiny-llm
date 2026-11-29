@@ -64,13 +64,19 @@ class Request:
 
     def try_prefill(self):
         if self.is_prefill_done:
-            return
+            raise ValueError("Prefill is already done")
         device = getattr(self.model, "device", torch.device("cpu"))
-        y = torch.tensor([self.prompt_tokens], dtype=torch.long, device=device)
-        token = int(_step(self.model, y, self.offset, self.kv_cache)[0].item())
-        self.offset = len(self.prompt_tokens)
-        self.is_prefill_done = True
-        self.decode_done(token, update_offset=False)
+        start = self.offset
+        end = min(start + self.prefill_max_step, len(self.prompt_tokens))
+        chunk = self.prompt_tokens[start:end]
+        y = torch.tensor([chunk], dtype=torch.long, device=device)
+        token = int(_step(self.model, y, start, self.kv_cache)[0].item())
+        for layer in self.kv_cache:
+            layer.materialize()
+        self.offset = end
+        if self.offset >= len(self.prompt_tokens):
+            self.is_prefill_done = True
+            self.decode_done(token, update_offset=False)
 
     def decode_done(self, token: int, update_offset: bool = True):
         if update_offset:
@@ -112,76 +118,90 @@ def batch_generate(
     pending_prefill_request: Request | None = None
     results: list[tuple[int, str]] = []
 
-    while queue or pending_prefill_request is not None or any(
-        req is not None for req in decode_requests
-    ):
-        if pending_prefill_request is None and queue:
-            prompt_idx, prompt = queue.popleft()
-            pending_prefill_request = Request(
-                model,
-                tokenizer,
-                prompt,
-                prefill_max_step=prefill_step,
-                prompt_idx=prompt_idx,
-                max_seq_len=max_seq_len,
-            )
+    try:
+        while queue or pending_prefill_request is not None or any(
+            req is not None for req in decode_requests
+        ):
+            if pending_prefill_request is None and queue:
+                prompt_idx, prompt = queue.popleft()
+                pending_prefill_request = Request(
+                    model,
+                    tokenizer,
+                    prompt,
+                    prefill_max_step=prefill_step,
+                    prompt_idx=prompt_idx,
+                    max_seq_len=max_seq_len,
+                )
 
-        if pending_prefill_request is not None:
-            if not pending_prefill_request.is_prefill_done:
-                pending_prefill_request.try_prefill()
-            if pending_prefill_request.is_prefill_done:
-                if pending_prefill_request.is_done or pending_prefill_request.reaches_max_seq_len(
-                    max_seq_len
-                ):
-                    results.append(
-                        (
-                            pending_prefill_request.prompt_idx,
-                            pending_prefill_request.text(),
+            if pending_prefill_request is not None:
+                if not pending_prefill_request.is_prefill_done:
+                    pending_prefill_request.try_prefill()
+                if pending_prefill_request.is_prefill_done:
+                    if pending_prefill_request.is_done or pending_prefill_request.reaches_max_seq_len(
+                        max_seq_len
+                    ):
+                        results.append(
+                            (
+                                pending_prefill_request.prompt_idx,
+                                pending_prefill_request.text(),
+                            )
                         )
-                    )
-                    _release_kv_cache(pending_prefill_request.kv_cache)
-                    pending_prefill_request = None
-                else:
-                    free_slot = next(
-                        (i for i, req in enumerate(decode_requests) if req is None),
-                        None,
-                    )
-                    if free_slot is not None:
-                        for layer_batch, layer_req in zip(
-                            batch_kv_cache, pending_prefill_request.kv_cache
-                        ):
-                            layer_batch.add_request(layer_req, free_slot)
-                        decode_requests[free_slot] = pending_prefill_request
+                        _release_kv_cache(pending_prefill_request.kv_cache)
                         pending_prefill_request = None
+                    else:
+                        free_slot = next(
+                            (i for i, req in enumerate(decode_requests) if req is None),
+                            None,
+                        )
+                        if free_slot is not None:
+                            for layer_batch, layer_req in zip(
+                                batch_kv_cache, pending_prefill_request.kv_cache
+                            ):
+                                layer_batch.add_request(layer_req, free_slot)
+                            decode_requests[free_slot] = pending_prefill_request
+                            pending_prefill_request = None
 
-        if any(req is not None for req in decode_requests):
-            next_tokens = [
-                req.next_token if req is not None else 0 for req in decode_requests
-            ]
-            next_offsets = [
-                req.offset if req is not None else 0 for req in decode_requests
-            ]
-            y = torch.tensor(next_tokens, dtype=torch.long, device=device).reshape(
-                batch_size, 1
+            if any(req is not None for req in decode_requests):
+                next_tokens = [
+                    req.next_token if req is not None else 0 for req in decode_requests
+                ]
+                next_offsets = [
+                    req.offset if req is not None else 0 for req in decode_requests
+                ]
+                y = torch.tensor(next_tokens, dtype=torch.long, device=device).reshape(
+                    batch_size, 1
+                )
+                offsets = torch.tensor(next_offsets, dtype=torch.long, device=device)
+                emitted = _step(model, y, offsets, batch_kv_cache)
+                for i, req in enumerate(decode_requests):
+                    if req is None:
+                        continue
+                    req.decode_done(int(emitted[i].item()))
+                    if req.is_done or req.reaches_max_seq_len(max_seq_len):
+                        for layer_batch in batch_kv_cache:
+                            layer_batch.remove_request(i)
+                        results.append((req.prompt_idx, req.text()))
+                        decode_requests[i] = None
+
+            _print_progress(
+                decode_requests,
+                pending_prefill_request,
+                len(queue),
+                len(results),
+                len(prompts),
             )
-            offsets = torch.tensor(next_offsets, dtype=torch.long, device=device)
-            emitted = _step(model, y, offsets, batch_kv_cache)
-            for i, req in enumerate(decode_requests):
-                if req is None:
-                    continue
-                req.decode_done(int(emitted[i].item()))
-                if req.is_done or req.reaches_max_seq_len(max_seq_len):
-                    for layer_batch in batch_kv_cache:
-                        layer_batch.remove_request(i)
-                    results.append((req.prompt_idx, req.text()))
-                    decode_requests[i] = None
 
-        _print_progress(
-            decode_requests,
-            pending_prefill_request,
-            len(queue),
-            len(results),
-            len(prompts),
-        )
-
-    return results
+        return results
+    finally:
+        released: set[int] = set()
+        for layer_batch in batch_kv_cache:
+            for i in range(layer_batch.max_active_requests):
+                cache = layer_batch.kv_caches[i]
+                if cache is not None:
+                    released.add(id(cache))
+                    layer_batch.remove_request(i)
+        if pending_prefill_request is not None:
+            for cache in pending_prefill_request.kv_cache:
+                if id(cache) not in released:
+                    released.add(id(cache))
+                    cache.release()
