@@ -668,8 +668,86 @@ Tensor attention_cuda(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
-Tensor paged_cache_update_cuda(Tensor, Tensor, int64_t, int64_t) {
-    TORCH_CHECK(false, "Week 3 Day 3: implement CUDA paged cache update");
+template <typename T>
+__global__ void paged_cache_update_kernel(
+    T* __restrict__ pages,
+    const T* __restrict__ chunk,
+    int64_t num_heads,
+    int64_t page_size,
+    int64_t head_dim,
+    int64_t length,
+    int64_t page_id,
+    int64_t start) {
+    int64_t total = num_heads * length * head_dim;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    int64_t d = idx % head_dim;
+    int64_t tmp = idx / head_dim;
+    int64_t s = tmp % length;
+    int64_t h = tmp / length;
+    int64_t dst =
+        ((page_id * num_heads + h) * page_size + (start + s)) * head_dim + d;
+    pages[dst] = chunk[idx];
+}
+
+Tensor paged_cache_update_cuda(
+    Tensor pages, Tensor chunk, int64_t page_id, int64_t start) {
+    TORCH_CHECK(pages.is_cuda() && chunk.is_cuda(), "pages and chunk must be CUDA tensors");
+    TORCH_CHECK(pages.is_contiguous(), "pages must be contiguous");
+    TORCH_CHECK(pages.dim() == 4 && chunk.dim() == 4, "pages and chunk must be 4D");
+    TORCH_CHECK(
+        chunk.size(0) == 1 && chunk.size(1) == pages.size(1) &&
+            chunk.size(3) == pages.size(3),
+        "chunk shape must be [1, H, length, D] matching pages [P, H, page_size, D]");
+    TORCH_CHECK(pages.scalar_type() == chunk.scalar_type(), "dtype mismatch");
+    TORCH_CHECK(page_id >= 0 && page_id < pages.size(0), "page_id out of range");
+    int64_t length = chunk.size(2);
+    TORCH_CHECK(
+        start >= 0 && start + length <= pages.size(2),
+        "paged write out of page bounds");
+
+    c10::cuda::CUDAGuard device_guard(pages.device());
+    Tensor chunk_c = chunk.contiguous();
+
+    int64_t num_heads = pages.size(1);
+    int64_t page_size = pages.size(2);
+    int64_t head_dim = pages.size(3);
+    int64_t total = num_heads * length * head_dim;
+    if (total == 0) {
+        return pages;
+    }
+
+    constexpr int threads = 256;
+    int64_t blocks = (total + threads - 1) / threads;
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    if (pages.scalar_type() == at::kFloat) {
+        paged_cache_update_kernel<float><<<blocks, threads, 0, stream>>>(
+            pages.data_ptr<float>(),
+            chunk_c.data_ptr<float>(),
+            num_heads,
+            page_size,
+            head_dim,
+            length,
+            page_id,
+            start);
+    } else if (pages.scalar_type() == at::kBFloat16) {
+        paged_cache_update_kernel<at::BFloat16><<<blocks, threads, 0, stream>>>(
+            pages.data_ptr<at::BFloat16>(),
+            chunk_c.data_ptr<at::BFloat16>(),
+            num_heads,
+            page_size,
+            head_dim,
+            length,
+            page_id,
+            start);
+    } else {
+        TORCH_CHECK(false, "paged_cache_update_cuda supports float32 and bfloat16 only");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return pages;
 }
 Tensor paged_attention_cuda(
     Tensor, Tensor, Tensor, Tensor, Tensor, int64_t, double, bool) {

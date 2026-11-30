@@ -145,14 +145,24 @@ class TinyKvFullCache(TinyKvCache):
             self.key_values = None
 
     def rewind(self, n: int):
-        if n < 0 or n > self.offset:
-            raise ValueError("remind out of boundary")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0 or n > self.offset:
+            raise ValueError(
+                f"rewind length {n!r} must be an int in [0, {self.offset}]"
+            )
+        if n == 0:
+            return
         if self.key_values is None:
             raise ValueError("empty")
         self.offset -= n
         if self.capacity is None:
-            k, v = self.key_values
-            self.key_values = (k[:, :, : self.offset, :], v[:, :, : self.offset, :])
+            if self.offset == 0:
+                self.key_values = None
+            else:
+                k, v = self.key_values
+                self.key_values = (
+                    k[:, :, : self.offset, :],
+                    v[:, :, : self.offset, :],
+                )
 
     def release(self):
         self.key_values = None
@@ -226,7 +236,82 @@ class BatchingKvCache(TinyKvCache):
         mask_length: int | None = None,
         mask: torch.Tensor | str | None = None,
     ) -> "PagedKvMetadata":
-        raise NotImplementedError("Week 3 Day 3: implement paged BatchingKvCache")
+        from .paged_kv_cache import PagedKvMetadata, TinyKvPagedCache
+
+        if keys.ndim != 4 or values.ndim != 4 or keys.shape != values.shape:
+            raise ValueError(
+                f"Expected matching 4D [B, H, L, D] tensors, got {keys.shape} and {values.shape}"
+            )
+        B, H, _, D = keys.shape
+        if B != self.max_active_requests:
+            raise ValueError(
+                f"Expected batch size {self.max_active_requests}, got {B}"
+            )
+
+        active: list[tuple[int, TinyKvPagedCache]] = []
+        pool = None
+        for i, slot_cache in enumerate(self.kv_caches):
+            if slot_cache is None:
+                continue
+            if not isinstance(slot_cache, TinyKvPagedCache):
+                raise ValueError(
+                    f"Slot {i} cache is {type(slot_cache).__name__}, expected TinyKvPagedCache"
+                )
+            if pool is None:
+                pool = slot_cache.pool
+            elif slot_cache.pool is not pool:
+                raise ValueError("All active paged caches in a batch must share one pool")
+            active.append((i, slot_cache))
+
+        if pool is None:
+            raise ValueError("BatchingKvCache has no active requests")
+
+        for i, _ in active:
+            pool._validate_kv_chunk(keys[i : i + 1], values[i : i + 1])
+
+        pool_state = pool.snapshot()
+        cache_states = [(slot_cache, slot_cache.snapshot()) for _, slot_cache in active]
+        try:
+            for i, slot_cache in active:
+                slot_cache.update_and_fetch_paged(
+                    keys[i : i + 1],
+                    values[i : i + 1],
+                    mask_length=mask_length,
+                    mask=mask,
+                )
+        except Exception:
+            for slot_cache, state in cache_states:
+                slot_cache.restore(state)
+            pool.restore(pool_state)
+            raise
+
+        key_pages = pool.key_pages
+        value_pages = pool.value_pages
+        if key_pages is None or value_pages is None:
+            raise ValueError("Paged pool storage has not been initialized")
+
+        device = key_pages.device
+        max_pages = max(slot_cache.num_pages for _, slot_cache in active)
+        block_table = torch.full(
+            (B, max_pages), -1, dtype=torch.int32, device=device
+        )
+        context_lens = torch.zeros((B,), dtype=torch.int32, device=device)
+        for i, slot_cache in active:
+            if slot_cache.page_ids:
+                block_table[i, : slot_cache.num_pages] = torch.tensor(
+                    slot_cache.page_ids, dtype=torch.int32, device=device
+                )
+            context_lens[i] = slot_cache.offset
+
+        self.HD = (H, D)
+        return PagedKvMetadata(
+            key_pages=key_pages,
+            value_pages=value_pages,
+            block_table=block_table,
+            context_lens=context_lens,
+            page_size=pool.page_size,
+            mask=mask,
+        )
 
     def add_request(self, prefilled: TinyKvCache, id: int):
         if id < 0 or id >= self.max_active_requests:
