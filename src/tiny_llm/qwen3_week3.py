@@ -2,6 +2,7 @@ from typing import Any
 
 import torch
 
+from .attention import paged_attention
 from .basics import linear
 from .kv_cache import TinyKvCache
 from .paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
@@ -77,27 +78,40 @@ class Qwen3MultiHeadAttention:
         v = v.transpose(1, 2)
 
         if self.use_paged_attention:
-            raise NotImplementedError("Week 3 Day 4: implement direct paged attention")
-
-        keys, values, _, mask = cache.update_and_fetch(
-            k, v, mask_length=L, mask=mask
-        )
-        S = keys.shape[2]
-        attention_mask = mask
-        if isinstance(mask, str) and mask == "causal":
-            off = int(offsets) if isinstance(offsets, int) else int(offsets[0])
-            query_pos = torch.arange(off, L + off, device=q.device)
-            key_pos = torch.arange(0, S, device=k.device)
-            attention_mask = key_pos[None, :] <= query_pos[:, None]
-        out = torch.nn.functional.scaled_dot_product_attention(
-            q,
-            keys,
-            values,
-            attn_mask=attention_mask,
-            is_causal=False,
-            dropout_p=0.0,
-            enable_gqa=True,
-        )
+            if not hasattr(cache, "update_and_fetch_paged"):
+                raise TypeError(
+                    "Qwen3ModelWeek3 with paged attention requires a paged KV cache"
+                )
+            meta = cache.update_and_fetch_paged(k, v, mask_length=L, mask=mask)
+            out = paged_attention(
+                q,
+                meta.key_pages,
+                meta.value_pages,
+                meta.block_table,
+                meta.context_lens,
+                meta.page_size,
+                mask=meta.mask,
+            )
+        else:
+            keys, values, _, mask = cache.update_and_fetch(
+                k, v, mask_length=L, mask=mask
+            )
+            S = keys.shape[2]
+            attention_mask = mask
+            if isinstance(mask, str) and mask == "causal":
+                off = int(offsets) if isinstance(offsets, int) else int(offsets[0])
+                query_pos = torch.arange(off, L + off, device=q.device)
+                key_pos = torch.arange(0, S, device=k.device)
+                attention_mask = key_pos[None, :] <= query_pos[:, None]
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                keys,
+                values,
+                attn_mask=attention_mask,
+                is_causal=False,
+                dropout_p=0.0,
+                enable_gqa=True,
+            )
         out = (
             out.transpose(1, 2)
             .reshape(B, L, self.num_heads * self.head_dim)

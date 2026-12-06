@@ -111,4 +111,75 @@ def paged_attention(
     Week 3 Day 4 owns the correctness-first decode and long-prefill paths for
     both float32 and BF16. Day 5 optimizes the same public boundary.
     """
-    pass
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    if mask is None:
+        causal = False
+    elif isinstance(mask, str) and mask == "causal":
+        causal = True
+    else:
+        raise ValueError("paged_attention only supports mask=None or mask='causal'")
+
+    if (
+        query.ndim != 4
+        or key_pages.ndim != 4
+        or value_pages.shape != key_pages.shape
+        or block_table.ndim != 2
+        or context_lens.ndim != 1
+    ):
+        raise ValueError("invalid paged_attention tensor ranks or shapes")
+
+    B, _H_q, L, D = query.shape
+    num_pages = key_pages.shape[0]
+    max_pages = block_table.shape[1]
+    if (
+        key_pages.shape[2] != page_size
+        or block_table.shape[0] != B
+        or context_lens.shape[0] != B
+    ):
+        raise ValueError("mismatched batch size or page_size in paged_attention")
+
+    ctx_list = context_lens.tolist()
+    table_list = block_table.tolist()
+    seen_pages: set[int] = set()
+    for b, ctx_len in enumerate(ctx_list):
+        if ctx_len < 0:
+            raise ValueError(f"negative context_len {ctx_len} at batch {b}")
+        if ctx_len > 0 and ctx_len < L:
+            raise ValueError(
+                f"active context_len {ctx_len} is shorter than query length {L}"
+            )
+        live_pages = (ctx_len + page_size - 1) // page_size
+        if live_pages > max_pages:
+            raise ValueError(
+                f"context_len {ctx_len} requires {live_pages} pages, "
+                f"exceeding block_table width {max_pages}"
+            )
+        row = table_list[b]
+        for pid in row[:live_pages]:
+            if pid < 0 or pid >= num_pages:
+                raise ValueError(f"live page id {pid} out of range [0, {num_pages})")
+            if pid in seen_pages:
+                raise ValueError(f"duplicate live page id {pid} in block_table")
+            seen_pages.add(pid)
+        for pad in row[live_pages:]:
+            if pad != -1:
+                raise ValueError(
+                    f"non-live block_table entry must be -1, got {pad}"
+                )
+
+    if scale is None:
+        scale = 1.0 / (D**0.5)
+
+    from . import cuda_ops
+
+    return cuda_ops.paged_attention(
+        query.contiguous(),
+        key_pages.contiguous(),
+        value_pages.contiguous(),
+        block_table.contiguous(),
+        context_lens.contiguous(),
+        page_size,
+        scale,
+        causal,
+    )

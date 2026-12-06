@@ -749,7 +749,185 @@ Tensor paged_cache_update_cuda(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return pages;
 }
+template <typename T>
+__global__ void paged_attention_direct_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ key_pages,
+    const T* __restrict__ value_pages,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ context_lens,
+    T* __restrict__ out,
+    int64_t num_heads,
+    int64_t num_kv_heads,
+    int64_t q_len,
+    int64_t head_dim,
+    int64_t page_size,
+    int64_t max_pages,
+    float scale,
+    bool causal) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x);
+    int64_t q_row = idx % q_len;
+    int64_t tmp = idx / q_len;
+    int64_t h_q = tmp % num_heads;
+    int64_t b = tmp / num_heads;
+    int64_t h_kv = h_q / (num_heads / num_kv_heads);
+    int lane = threadIdx.x;
+
+    T* out_ptr = out + (((b * num_heads + h_q) * q_len + q_row) * head_dim);
+    int32_t ctx_len = context_lens[b];
+    int32_t visible_len = causal
+        ? (ctx_len - static_cast<int32_t>(q_len) + static_cast<int32_t>(q_row) + 1)
+        : ctx_len;
+    if (ctx_len <= 0 || visible_len <= 0) {
+        for (int64_t d = lane; d < head_dim; d += 32) {
+            out_ptr[d] = static_cast<T>(0.0f);
+        }
+        return;
+    }
+
+    const T* q_ptr = q + (((b * num_heads + h_q) * q_len + q_row) * head_dim);
+    const int32_t* bt_row = block_table + b * max_pages;
+
+    constexpr int MAX_D_PER_LANE = 8;
+    float q_reg[MAX_D_PER_LANE];
+    float acc[MAX_D_PER_LANE];
+#pragma unroll
+    for (int i = 0; i < MAX_D_PER_LANE; ++i) {
+        int64_t d = lane + i * 32;
+        q_reg[i] = (d < head_dim) ? static_cast<float>(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int32_t s = 0; s < visible_len; ++s) {
+        int32_t logical_page = s / static_cast<int32_t>(page_size);
+        int32_t slot = s % static_cast<int32_t>(page_size);
+        int64_t phys_page = static_cast<int64_t>(bt_row[logical_page]);
+
+        int64_t kv_offset =
+            ((phys_page * num_kv_heads + h_kv) * page_size + slot) * head_dim;
+        const T* k_ptr = key_pages + kv_offset;
+        const T* v_ptr = value_pages + kv_offset;
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < MAX_D_PER_LANE; ++i) {
+            int64_t d = lane + i * 32;
+            if (d < head_dim) {
+                dot += q_reg[i] * static_cast<float>(k_ptr[d]);
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+        }
+
+        float score = dot * scale;
+        float m_new = fmaxf(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        float p = expf(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+#pragma unroll
+        for (int i = 0; i < MAX_D_PER_LANE; ++i) {
+            int64_t d = lane + i * 32;
+            if (d < head_dim) {
+                acc[i] = acc[i] * alpha + p * static_cast<float>(v_ptr[d]);
+            }
+        }
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < MAX_D_PER_LANE; ++i) {
+        int64_t d = lane + i * 32;
+        if (d < head_dim) {
+            out_ptr[d] = static_cast<T>(acc[i] * inv_l);
+        }
+    }
+}
+
 Tensor paged_attention_cuda(
-    Tensor, Tensor, Tensor, Tensor, Tensor, int64_t, double, bool) {
-    TORCH_CHECK(false, "Week 3 Day 4: implement CUDA paged attention");
+    Tensor q,
+    Tensor key_pages,
+    Tensor value_pages,
+    Tensor block_table,
+    Tensor context_lens,
+    int64_t page_size,
+    double scale,
+    bool causal) {
+    TORCH_CHECK(
+        q.is_cuda() && key_pages.is_cuda() && value_pages.is_cuda() &&
+            block_table.is_cuda() && context_lens.is_cuda(),
+        "paged_attention_cuda requires CUDA tensors");
+    TORCH_CHECK(
+        q.dim() == 4 && key_pages.dim() == 4 && value_pages.sizes() == key_pages.sizes() &&
+            block_table.dim() == 2 && context_lens.dim() == 1,
+        "invalid paged_attention_cuda tensor shapes");
+    int64_t batch = q.size(0);
+    int64_t num_heads = q.size(1);
+    int64_t q_len = q.size(2);
+    int64_t head_dim = q.size(3);
+    int64_t num_kv_heads = key_pages.size(1);
+    int64_t max_pages = block_table.size(1);
+    TORCH_CHECK(head_dim > 0 && head_dim <= 256, "paged_attention_cuda supports head_dim in [1, 256]");
+    TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0, "invalid GQA head counts");
+    TORCH_CHECK(key_pages.size(2) == page_size && page_size > 0, "invalid page_size");
+    TORCH_CHECK(
+        block_table.scalar_type() == at::kInt && context_lens.scalar_type() == at::kInt,
+        "block_table and context_lens must be int32");
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    Tensor q_c = q.contiguous();
+    Tensor k_c = key_pages.contiguous();
+    Tensor v_c = value_pages.contiguous();
+    Tensor bt_c = block_table.contiguous();
+    Tensor cl_c = context_lens.contiguous();
+    Tensor out = at::empty_like(q_c);
+
+    int64_t total_warps = batch * num_heads * q_len;
+    if (total_warps == 0) {
+        return out;
+    }
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (q_c.scalar_type() == at::kFloat) {
+        paged_attention_direct_kernel<float><<<total_warps, 32, 0, stream>>>(
+            q_c.data_ptr<float>(),
+            k_c.data_ptr<float>(),
+            v_c.data_ptr<float>(),
+            bt_c.data_ptr<int32_t>(),
+            cl_c.data_ptr<int32_t>(),
+            out.data_ptr<float>(),
+            num_heads,
+            num_kv_heads,
+            q_len,
+            head_dim,
+            page_size,
+            max_pages,
+            static_cast<float>(scale),
+            causal);
+    } else if (q_c.scalar_type() == at::kBFloat16) {
+        paged_attention_direct_kernel<at::BFloat16><<<total_warps, 32, 0, stream>>>(
+            q_c.data_ptr<at::BFloat16>(),
+            k_c.data_ptr<at::BFloat16>(),
+            v_c.data_ptr<at::BFloat16>(),
+            bt_c.data_ptr<int32_t>(),
+            cl_c.data_ptr<int32_t>(),
+            out.data_ptr<at::BFloat16>(),
+            num_heads,
+            num_kv_heads,
+            q_len,
+            head_dim,
+            page_size,
+            max_pages,
+            static_cast<float>(scale),
+            causal);
+    } else {
+        TORCH_CHECK(false, "paged_attention_cuda supports float32 and bfloat16 only");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
