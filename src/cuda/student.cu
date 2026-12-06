@@ -849,6 +849,134 @@ __global__ void paged_attention_direct_kernel(
     }
 }
 
+__global__ void paged_attention_tiled_bf16_d128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ key_pages,
+    const __nv_bfloat16* __restrict__ value_pages,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ context_lens,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_heads,
+    int64_t num_kv_heads,
+    int64_t q_len,
+    int64_t page_size,
+    int64_t max_pages,
+    float scale,
+    bool causal) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    int64_t bhq = static_cast<int64_t>(blockIdx.y);
+    int64_t b = bhq / num_heads;
+    int64_t h_q = bhq % num_heads;
+    int64_t h_kv = h_q / (num_heads / num_kv_heads);
+
+    int64_t q_block_start = static_cast<int64_t>(blockIdx.x) * kAttnBq;
+    int64_t q_row = q_block_start + warp_id;
+    bool q_valid = q_row < q_len;
+
+    float q_reg[kAttnElemPerLane] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float o_reg[kAttnElemPerLane] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = -INFINITY;
+    float l_sum = 0.0f;
+
+    const __nv_bfloat16* q_ptr = q + (bhq * q_len + q_row) * kAttnHeadDim;
+    if (q_valid) {
+#pragma unroll
+        for (int i = 0; i < kAttnElemPerLane; ++i) {
+            q_reg[i] = __bfloat162float(q_ptr[lane + i * 32]);
+        }
+    }
+
+    int32_t ctx_len = context_lens[b];
+    int64_t q_block_last = q_block_start + kAttnBq - 1;
+    if (q_block_last >= q_len) {
+        q_block_last = q_len - 1;
+    }
+
+    int32_t block_visible_len = ctx_len;
+    if (causal) {
+        int64_t causal_end =
+            static_cast<int64_t>(ctx_len) - q_len + q_block_last + 1;
+        if (causal_end < block_visible_len) {
+            block_visible_len = static_cast<int32_t>(causal_end);
+        }
+    }
+    if (ctx_len <= 0 || block_visible_len < 0) {
+        block_visible_len = 0;
+    }
+
+    const int32_t* bt_row = block_table + b * max_pages;
+    int64_t max_causal_k = static_cast<int64_t>(ctx_len) - q_len + q_row;
+
+    __shared__ __nv_bfloat16 k_tile[kAttnBk][kAttnHeadDim];
+    __shared__ __nv_bfloat16 v_tile[kAttnBk][kAttnHeadDim];
+
+    for (int32_t k_start = 0; k_start < block_visible_len; k_start += kAttnBk) {
+        int32_t tile_len = block_visible_len - k_start;
+        if (tile_len > kAttnBk) {
+            tile_len = kAttnBk;
+        }
+
+        for (int32_t r = 0; r < tile_len; ++r) {
+            int32_t k_pos = k_start + r;
+            int32_t logical_page = k_pos / static_cast<int32_t>(page_size);
+            int32_t slot = k_pos % static_cast<int32_t>(page_size);
+            int64_t phys_page = static_cast<int64_t>(bt_row[logical_page]);
+            int64_t kv_offset =
+                ((phys_page * num_kv_heads + h_kv) * page_size + slot) *
+                kAttnHeadDim;
+            k_tile[r][tid] = key_pages[kv_offset + tid];
+            v_tile[r][tid] = value_pages[kv_offset + tid];
+        }
+        __syncthreads();
+
+        if (q_valid) {
+            for (int32_t j = 0; j < tile_len; ++j) {
+                int64_t k_pos = static_cast<int64_t>(k_start + j);
+                if (causal && k_pos > max_causal_k) {
+                    break;
+                }
+
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kAttnElemPerLane; ++i) {
+                    dot += q_reg[i] *
+                           __bfloat162float(k_tile[j][lane + i * 32]);
+                }
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+                }
+
+                float score = dot * scale;
+                float m_new = fmaxf(m, score);
+                float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+                float p = expf(score - m_new);
+                l_sum = l_sum * alpha + p;
+                m = m_new;
+
+#pragma unroll
+                for (int i = 0; i < kAttnElemPerLane; ++i) {
+                    o_reg[i] = o_reg[i] * alpha +
+                               p * __bfloat162float(v_tile[j][lane + i * 32]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_valid) {
+        __nv_bfloat16* out_ptr = out + (bhq * q_len + q_row) * kAttnHeadDim;
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kAttnElemPerLane; ++i) {
+            out_ptr[lane + i * 32] = __float2bfloat16(o_reg[i] * inv_l);
+        }
+    }
+}
+
 Tensor paged_attention_cuda(
     Tensor q,
     Tensor key_pages,
@@ -910,21 +1038,53 @@ Tensor paged_attention_cuda(
             static_cast<float>(scale),
             causal);
     } else if (q_c.scalar_type() == at::kBFloat16) {
-        paged_attention_direct_kernel<at::BFloat16><<<total_warps, 32, 0, stream>>>(
-            q_c.data_ptr<at::BFloat16>(),
-            k_c.data_ptr<at::BFloat16>(),
-            v_c.data_ptr<at::BFloat16>(),
-            bt_c.data_ptr<int32_t>(),
-            cl_c.data_ptr<int32_t>(),
-            out.data_ptr<at::BFloat16>(),
-            num_heads,
-            num_kv_heads,
-            q_len,
-            head_dim,
-            page_size,
-            max_pages,
-            static_cast<float>(scale),
-            causal);
+        if (q_len > 8 && head_dim == kAttnHeadDim) {
+            dim3 grid(
+                static_cast<unsigned int>((q_len + kAttnBq - 1) / kAttnBq),
+                static_cast<unsigned int>(batch * num_heads));
+            paged_attention_tiled_bf16_d128_kernel<<<
+                grid,
+                kAttnThreads,
+                0,
+                stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(
+                    q_c.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(
+                    k_c.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(
+                    v_c.data_ptr<at::BFloat16>()),
+                bt_c.data_ptr<int32_t>(),
+                cl_c.data_ptr<int32_t>(),
+                reinterpret_cast<__nv_bfloat16*>(
+                    out.data_ptr<at::BFloat16>()),
+                num_heads,
+                num_kv_heads,
+                q_len,
+                page_size,
+                max_pages,
+                static_cast<float>(scale),
+                causal);
+        } else {
+            paged_attention_direct_kernel<at::BFloat16><<<
+                total_warps,
+                32,
+                0,
+                stream>>>(
+                q_c.data_ptr<at::BFloat16>(),
+                k_c.data_ptr<at::BFloat16>(),
+                v_c.data_ptr<at::BFloat16>(),
+                bt_c.data_ptr<int32_t>(),
+                cl_c.data_ptr<int32_t>(),
+                out.data_ptr<at::BFloat16>(),
+                num_heads,
+                num_kv_heads,
+                q_len,
+                head_dim,
+                page_size,
+                max_pages,
+                static_cast<float>(scale),
+                causal);
+        }
     } else {
         TORCH_CHECK(false, "paged_attention_cuda supports float32 and bfloat16 only");
     }
