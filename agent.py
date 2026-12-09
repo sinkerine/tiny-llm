@@ -1,4 +1,4 @@
-"""Run the Week 4 agent loop with a real local MLX model."""
+"""Run the Week 4 agent loop with a real local PyTorch/CUDA model."""
 
 from __future__ import annotations
 
@@ -8,8 +8,21 @@ import shlex
 import sys
 from pathlib import Path
 
-from model_names import shortcut_name_to_full_name
 from tiny_llm import agent
+
+
+_HF_MODEL_SHORTCUTS = {
+    "qwen3-0.6b": "Qwen/Qwen3-0.6B",
+    "qwen3-1.7b": "Qwen/Qwen3-1.7B",
+    "qwen3-4b": "Qwen/Qwen3-4B",
+    "qwen3-8b": "Qwen/Qwen3-8B",
+    "qwen3-30b-a3b": "Qwen/Qwen3-30B-A3B",
+    "qwen3-moe-30b-a3b": "Qwen/Qwen3-30B-A3B",
+}
+
+
+def resolve_model_name(model_name: str) -> str:
+    return _HF_MODEL_SHORTCUTS.get(model_name.lower(), model_name)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,8 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="pre-created disposable workspace containing no secrets",
     )
-    parser.add_argument("--model", default="qwen3-4b")
-    parser.add_argument("--device", choices=["cpu", "gpu"], default="gpu")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B")
+    parser.add_argument("--device", choices=["cpu", "cuda", "gpu"], default="cuda")
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--max-steps", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=256)
@@ -130,31 +143,48 @@ def main() -> int:
 
     workspace = agent.Workspace(policy, confirm_tool, store)
     limits = agent.AgentLimits(max_steps=args.max_steps)
-    model_name = shortcut_name_to_full_name(args.model)
+    model_name = resolve_model_name(args.model)
+    device = "cuda" if args.device in ("cuda", "gpu") else "cpu"
 
     try:
-        import mlx.core as mx
-        from mlx_lm import load
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        mlx_model, tokenizer = load(model_name)
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but no GPU is available")
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        hf_model = (
+            AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype)
+            .to(device)
+            .eval()
+        )
     except Exception as error:
         parser.exit(1, f"error: could not load local model {model_name}: {error}\n")
 
+    @torch.inference_mode()
     def generate(messages):
-        from mlx_lm import generate as mlx_generate
-
         prompt = tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=args.enable_thinking,
         )
-        return mlx_generate(
-            mlx_model,
-            tokenizer,
+        encoded = tokenizer(
             prompt,
-            max_tokens=args.max_tokens,
-            verbose=False,
+            return_tensors="pt",
+            add_special_tokens=False,
+        ).to(device)
+        output_ids = hf_model.generate(
+            **encoded,
+            max_new_tokens=args.max_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+        prompt_len = encoded["input_ids"].shape[1]
+        return tokenizer.decode(
+            output_ids[0, prompt_len:],
+            skip_special_tokens=True,
         )
 
     print("model> " + model_name)
@@ -164,14 +194,13 @@ def main() -> int:
     if log_path is not None:
         print("receipt log> " + str(log_path))
 
-    with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
-        result = agent.run_agent(
-            task,
-            generate,
-            workspace,
-            limits,
-            lambda event: show_event(agent, event),
-        )
+    result = agent.run_agent(
+        task,
+        generate,
+        workspace,
+        limits,
+        lambda event: show_event(agent, event),
+    )
 
     if result.completed:
         print("\nfinished> " + (result.final or ""))

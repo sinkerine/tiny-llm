@@ -183,7 +183,8 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from mlx_lm import generate as mlx_generate, load
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from tiny_llm.agent import (
     ArtifactStore,
     BoundedEvidenceWorkspace,
@@ -204,13 +205,17 @@ artifact_root = Path(artifact_directory.name)
     encoding="utf-8",
 )
 
-mlx_model, tokenizer = load("Qwen/Qwen3-0.6B-MLX-4bit")
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+hf_model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-0.6B", dtype=torch.bfloat16
+).to("cuda").eval()
 artifacts = ArtifactStore(artifact_root)
 workspace = BoundedEvidenceWorkspace(
     Workspace(ToolPolicy(workspace_root, max_file_bytes=64_000)),
     artifacts,
 )
 
+@torch.inference_mode()
 def generate(messages):
     prompt = tokenizer.apply_chat_template(
         messages,
@@ -218,8 +223,16 @@ def generate(messages):
         add_generation_prompt=True,
         enable_thinking=False,
     )
-    return mlx_generate(
-        mlx_model, tokenizer, prompt, max_tokens=256, verbose=False
+    encoded = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to("cuda")
+    output_ids = hf_model.generate(
+        **encoded,
+        max_new_tokens=256,
+        do_sample=False,
+        pad_token_id=tokenizer.eos_token_id,
+    )
+    return tokenizer.decode(
+        output_ids[0, encoded["input_ids"].shape[1]:],
+        skip_special_tokens=True,
     )
 
 run = run_agent(

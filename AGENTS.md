@@ -12,7 +12,7 @@
 
 ## Environment Requirements
 
-- This branch targets Linux/CUDA for Weeks 1–3; see `CUDA.md`.
+- This branch targets Linux/CUDA for Weeks 1–4; see `CUDA.md`.
 - Keep all student exercises unfinished. Port existing reference solutions only.
 - Enter `nix develop` (or use direnv), then install dependencies:
 
@@ -21,9 +21,8 @@ uv sync --locked
 pdm run check-installation
 ```
 
-- Week 4 retains MLX/Metal and is outside the CUDA test scope.
-- Weeks 2–3 use PyTorch and native C++/CUDA extensions. Week 2 Day 1 and Week 3
-  Days 1–2 need no new native kernels beyond Week 2.
+- Weeks 2–3 use PyTorch and native C++/CUDA extensions. Week 2 Day 1, Week 3
+  Days 1–2, and Week 4 need no new native kernels beyond Week 2.
 - Before native Week 2 Day 2–5 and Week 3 Day 3–5 tests, run
   `nix develop --command pdm run build-ext-ref` for reference checks and
   `pdm run build-ext` for learner checks. The latter builds fail-closed learner

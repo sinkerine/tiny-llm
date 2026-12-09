@@ -47,7 +47,7 @@ cache, stops at EOS, and releases every cache in a `finally` block.
 The supplied Day 1 test checks `generate_response()` with the course tokenizer
 and model boundary: exact prompt and thinking offsets, EOS stopping, the token
 limit, a fresh cache for each call, and cache release on normal and exceptional
-paths. The `pdm run agent` CLI still uses its own MLX-LM generation adapter, so
+paths. The `pdm run agent` CLI still uses its own Transformers generation adapter, so
 a successful live CLI run is not evidence for this helper; the cumulative Day
 1 checkpoint is.
 

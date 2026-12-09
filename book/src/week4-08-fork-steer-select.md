@@ -155,18 +155,22 @@ The name must identify exactly one outcome, and that outcome must pass its Day
 outcomes, or a failing branch. Day 8 does not invent a hidden score or ask
 another model to judge the traces.
 
-## Manual Qwen/MLX Walkthrough
+## Manual Qwen/CUDA Walkthrough
 
 Complete Weeks 1–3 and the Day 8 TODOs first. Use a cached local Qwen model and
 the same dense compatibility path:
 
 ```python
-from mlx_lm import load
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from tiny_llm import Qwen3ModelWeek3
 from tiny_llm.agent import KvPrefixGenerator, create_checkpoint
 
-mlx_model, tokenizer = load("Qwen/Qwen3-0.6B-MLX-4bit")
-model = Qwen3ModelWeek3(mlx_model, enable_paged_attention=False)
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+hf_model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-0.6B", dtype=torch.bfloat16
+).to("cuda").eval()
+model = Qwen3ModelWeek3(hf_model, enable_paged_attention=False)
 prefix_generator = KvPrefixGenerator(model, tokenizer, max_tokens=128)
 ```
 

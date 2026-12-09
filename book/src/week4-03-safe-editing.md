@@ -220,19 +220,15 @@ lets a real model plan the same Day 3 cycle from one natural-language goal.
 Its wording and tool order can vary, and completion is not an automated test.
 Use a fresh disposable directory with no secrets.
 
-The CLI default is `qwen3-4b` (`Qwen/Qwen3-4B-MLX-4bit`), whose cached weights
-use about 2 GiB; use that lower-resource option when needed. The recorded
-exploratory run below used `mlx-community/Qwen3-30B-A3B-4bit`, whose cached
-weights use about 16 GiB and require sufficient Apple unified memory. Model
-behavior and tool order vary with either choice. Both require macOS on Apple
-Silicon and the installed MLX dependencies. An uncached first run downloads
-the selected weights from Hugging Face and needs network access plus the
-corresponding free disk space. If MLX, network access, disk space, unified
-memory, or the weights are unavailable, model loading fails before any tool
-call; do not treat a scripted checkpoint as evidence that this live run
-occurred.
+The CLI default is `Qwen/Qwen3-4B` (or pass `--model Qwen/Qwen3-0.6B` for a
+smaller local checkpoint) on PyTorch/CUDA (`--device cuda`, or `--device cpu`).
+An uncached first run downloads the selected weights from Hugging Face and needs
+network access plus the corresponding free disk space. If CUDA, network access,
+disk space, GPU memory, or the weights are unavailable, model loading fails
+before any tool call; do not treat a scripted checkpoint as evidence that this
+live run occurred.
 
-As on Day 2, this CLI's supplied MLX-LM adapter bypasses the learner-owned
+As on Day 2, this CLI's supplied Transformers adapter bypasses the learner-owned
 `generate_response()` helper. It does exercise your loop, workspace,
 approval, effect, and receipt paths.
 
@@ -258,7 +254,7 @@ may run, including its exact arguments. Each proposed write, edit, or command
 still pauses at a default-No learner approval prompt:
 
 ```bash
-pdm run agent -- --model mlx-community/Qwen3-30B-A3B-4bit --root "$EDIT_ROOT" \
+pdm run agent -- --model Qwen/Qwen3-4B --root "$EDIT_ROOT" \
   --allow-writes \
   --allow-command "python validate.py" \
   --receipt-log .agent-receipts.jsonl \

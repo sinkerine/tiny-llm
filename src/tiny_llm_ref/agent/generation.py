@@ -29,7 +29,7 @@ def generate_response(
 ) -> str:
     """Week 4, Day 1: decode one action with the course model and a fresh cache."""
 
-    import mlx.core as mx
+    import torch
 
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
@@ -39,19 +39,25 @@ def generate_response(
         add_generation_prompt=True,
         enable_thinking=enable_thinking,
     )
-    tokens = mx.array(tokenizer.encode(prompt, add_special_tokens=False))
+    device = getattr(model, "device", None)
+    tokens = torch.tensor(
+        tokenizer.encode(prompt, add_special_tokens=False),
+        dtype=torch.long,
+        device=device,
+    )
     caches = list(cache_factory())
     output: list[int] = []
     offset = 0
     try:
-        for _ in range(max_tokens):
-            logits = model(tokens[None], offset, caches)[:, -1, :]
-            token = int(mx.argmax(logits, axis=-1).item())
-            if token == tokenizer.eos_token_id:
-                break
-            output.append(token)
-            offset += tokens.size
-            tokens = mx.array([token])
+        with torch.inference_mode():
+            for _ in range(max_tokens):
+                logits = model(tokens[None], offset, caches)[:, -1, :]
+                token = int(torch.argmax(logits, dim=-1).item())
+                if token == tokenizer.eos_token_id:
+                    break
+                output.append(token)
+                offset += int(tokens.numel())
+                tokens = torch.tensor([token], dtype=torch.long, device=device)
         return tokenizer.decode(output)
     finally:
         for cache in caches:

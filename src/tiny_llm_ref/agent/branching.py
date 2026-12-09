@@ -77,7 +77,7 @@ class KvPrefixGenerator:
     def save_checkpoint(self, messages: list[Message]) -> ModelCheckpoint:
         """Render and prefill one checkpoint prefix exactly once."""
 
-        import mlx.core as mx
+        import torch
 
         if self._checkpoint is not None:
             raise AgentError("prefix checkpoint was already saved")
@@ -86,8 +86,10 @@ class KvPrefixGenerator:
         if not token_ids:
             raise AgentError("checkpoint prompt must contain at least one token")
         caches = [TinyKvFullCache() for _ in range(self._layer_count)]
-        tokens = mx.array(token_ids)
-        self._model(tokens[None], 0, caches, logits_to_keep=1)
+        device = getattr(self._model, "device", None)
+        tokens = torch.tensor(token_ids, dtype=torch.long, device=device)
+        with torch.inference_mode():
+            self._model(tokens[None], 0, caches, logits_to_keep=1)
         for cache in caches:
             cache.materialize()
         if any(cache.key_values is None for cache in caches):
@@ -131,7 +133,7 @@ class KvPrefixGenerator:
         return branch
 
     def __call__(self, messages: list[Message]) -> str:
-        import mlx.core as mx
+        import torch
 
         if not self._restored or self._checkpoint is None:
             raise AgentError("restore the checkpoint before generating")
@@ -145,21 +147,25 @@ class KvPrefixGenerator:
             raise AgentError("steered prompt must add tokens after the saved prefix")
 
         caches = self._fork_caches()
-        tokens = mx.array(suffix)
+        device = getattr(self._model, "device", None)
+        tokens = torch.tensor(suffix, dtype=torch.long, device=device)
         offset = prefix_size
-        logits = self._model(tokens[None], offset, caches, logits_to_keep=1)[:, -1, :]
-        offset += len(suffix)
         output: list[int] = []
-        for _ in range(self._max_tokens):
-            token = int(mx.argmax(logits, axis=-1).item())
-            if token == self._tokenizer.eos_token_id:
-                break
-            output.append(token)
-            tokens = mx.array([token])
+        with torch.inference_mode():
             logits = self._model(tokens[None], offset, caches, logits_to_keep=1)[
                 :, -1, :
             ]
-            offset += 1
+            offset += len(suffix)
+            for _ in range(self._max_tokens):
+                token = int(torch.argmax(logits, dim=-1).item())
+                if token == self._tokenizer.eos_token_id:
+                    break
+                output.append(token)
+                tokens = torch.tensor([token], dtype=torch.long, device=device)
+                logits = self._model(tokens[None], offset, caches, logits_to_keep=1)[
+                    :, -1, :
+                ]
+                offset += 1
         self._response_index += 1
         self._reuse = PrefixReuse(
             prefix_size,

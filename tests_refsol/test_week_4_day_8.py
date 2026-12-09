@@ -7,7 +7,7 @@ import shutil
 import sys
 from dataclasses import replace
 
-import mlx.core as mx
+import torch
 import pytest
 
 from .tiny_llm_base import (
@@ -75,13 +75,17 @@ class DenseEosModel:
             None if cache.key_values is None else id(cache.key_values[0])
             for cache in caches
         )
-        keys = mx.reshape(tokens.astype(mx.float32), (1, 1, size, 1))
+        keys = tokens.to(torch.float32).reshape(1, 1, size, 1)
         for layer, cache in enumerate(caches):
             cache.update_and_fetch(keys + layer, keys + layer)
         after = tuple(id(cache.key_values[0]) for cache in caches)
         self.calls.append((offset, size, tuple(caches), before, after))
-        return mx.concatenate(
-            [mx.ones((1, size, 1)), mx.zeros((1, size, 127))], axis=-1
+        return torch.cat(
+            [
+                torch.ones((1, size, 1), device=tokens.device),
+                torch.zeros((1, size, 127), device=tokens.device),
+            ],
+            dim=-1,
         )
 
 

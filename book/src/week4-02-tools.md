@@ -193,20 +193,16 @@ separate manual run is exploratory: a real model chooses the tools, so its
 wording and exact tool order may vary. Use only a disposable directory that
 contains no secrets or private source.
 
-The CLI defaults to `qwen3-4b` (`Qwen/Qwen3-4B-MLX-4bit`), whose cached weights
-use about 2 GiB; use that lower-resource option when needed. The recorded
-exploratory run below used `mlx-community/Qwen3-30B-A3B-4bit`, whose cached
-weights use about 16 GiB and require sufficient Apple unified memory. Model
-behavior and tool order vary with either choice. Both use the local MLX model
-path already used by this repository. You need macOS on Apple Silicon and the
-installed MLX dependencies. The first run downloads the selected weights from
-Hugging Face when they are not cached, so it also needs network access and the
-corresponding free disk space. If MLX is unavailable or the weights cannot be
-loaded, the command exits before the agent calls a workspace tool; it does not
-substitute scripted output.
+The CLI defaults to `Qwen/Qwen3-4B` (or pass `--model Qwen/Qwen3-0.6B` for a
+smaller local checkpoint). Both run on PyTorch/CUDA (`--device cuda`, or
+`--device cpu`) using Hugging Face weights cached under `~/.cache/tiny-llm`.
+The first run downloads the selected weights from Hugging Face when they are
+not cached, so it also needs network access and the corresponding free disk
+space. If CUDA or the weights are unavailable, the command exits before the
+agent calls a workspace tool; it does not substitute scripted output.
 
-This CLI uses a supplied MLX-LM generation adapter. It exercises your Day 1
-loop and Day 2 workspace, but it does not call the learner-owned
+This CLI uses a supplied Transformers generation adapter. It exercises your
+Day 1 loop and Day 2 workspace, but it does not call the learner-owned
 `generate_response()` helper or prove the Weeks 1--3 course model/cache path.
 
 Create a tiny read-only workspace, then give the model one goal:
@@ -217,7 +213,7 @@ mkdir "$INSPECT_ROOT/src"
 printf '%s\n' '# Pocket Weather' 'A tiny terminal forecast project.' > "$INSPECT_ROOT/README.md"
 printf '%s\n' 'def forecast(city):' '    return f"Sunny in {city}"' > "$INSPECT_ROOT/src/weather.py"
 
-pdm run agent -- --model mlx-community/Qwen3-30B-A3B-4bit --root "$INSPECT_ROOT" \
+pdm run agent -- --model Qwen/Qwen3-4B --root "$INSPECT_ROOT" \
   "Inspect this workspace and explain its purpose and the behavior implemented in its source file. Use the available workspace tools to gather evidence from both the project overview and the source file. Your first response must be one tool request, every response must contain exactly one JSON object, and you must not finish until you have read the source file."
 ```
 

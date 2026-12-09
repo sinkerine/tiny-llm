@@ -32,8 +32,8 @@ Days 1 through N, then runs those files together. A later checkpoint therefore
 rechecks every earlier mechanism it builds on.
 
 The real-model `pdm run agent` command currently exercises the learner loop,
-workspace, approvals, and receipts from Days 1--3, but its MLX-LM adapter calls
-`mlx_lm.generate` directly. It does **not** exercise the learner-owned
+workspace, approvals, and receipts from Days 1--3, using a PyTorch/CUDA
+Hugging Face `transformers` adapter (`hf_model.generate`). It does **not** exercise the learner-owned
 `generate_response` helper or the Week 1--3 course model/cache path. Day 1 now
 tests that helper directly, and Day 8 reconnects to the course model/cache path
 in a deterministic test and a manual walkthrough. After all nine days are

@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-import mlx.core as mx
+import torch
 import pytest
 
 from .tiny_llm_base import (
@@ -288,7 +288,7 @@ class _TokenModel:
         self.calls.append((tokens.tolist(), offset, tuple(caches)))
         row = [-1.0] * 128
         row[token] = 1.0
-        return mx.array([[row] * int(tokens.size)])
+        return torch.tensor([[row] * int(tokens.numel())], dtype=torch.float32, device=tokens.device)
 
 
 def test_task_10_generation_uses_the_exact_prompt_offsets_eos_and_releases():

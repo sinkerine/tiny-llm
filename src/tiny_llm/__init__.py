@@ -1,4 +1,4 @@
-"""PyTorch/CUDA course runtime for Weeks 1, 2, and 3."""
+"""PyTorch/CUDA course runtime for Weeks 1, 2, 3, and 4."""
 
 from .attention import (
     scaled_dot_product_attention_simple,
@@ -32,3 +32,4 @@ from .quantize import (
 )
 from .week2_kernels import FastRMSNorm, FastRoPE, swiglu, dense_prefill_attention_mma
 from .generate_week2 import cached_generate
+from .agent import *  # noqa: F403

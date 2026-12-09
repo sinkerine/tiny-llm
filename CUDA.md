@@ -1,10 +1,10 @@
-# Weeks 1–3 on CUDA
+# Weeks 1–4 on CUDA
 
-Weeks 1–3 use PyTorch tensors on Linux with an NVIDIA GPU. Student tasks in
+Weeks 1–4 use PyTorch tensors on Linux with an NVIDIA GPU. Student tasks in
 `src/tiny_llm` remain exercises; completed reference implementations are in
-`src/tiny_llm_ref`. Weeks 2–3 use native C++/CUDA kernels. Week 4 remains
-historical MLX/Metal and is outside this port. CUDA package imports
-do not import MLX or eagerly build native extensions.
+`src/tiny_llm_ref`. Weeks 2–3 use native C++/CUDA kernels, and Week 4 runs on
+the same PyTorch/CUDA runtime and Hugging Face models/tokenizers. CUDA package
+imports do not import MLX or eagerly build native extensions.
 
 ## Environment
 
@@ -196,4 +196,12 @@ nix develop --command pdm run main --loader week3 --solution ref \
   --model Qwen/Qwen3-0.6B --max-seq-len 64 --batch-size 1
 ```
 
-The original Apple CLI remains in `scripts/main_mlx.py` for Week 4. Preserved `*_mlx.py` modules support that historical backend.
+## Week 4 coding agent on PyTorch/CUDA
+
+Week 4 (`src/tiny_llm_ref/agent/`, `src/tiny_llm/agent/`, `agent.py`, `week4-capstone.py`) runs on PyTorch/CUDA and Hugging Face `transformers`:
+
+- `generate_response()` and `KvPrefixGenerator` use `torch.Tensor` on `model.device` (falling back to CPU for test doubles) with `torch.inference_mode()` and dense `TinyKvFullCache`.
+- `pdm run agent` loads local Hugging Face models (for example `Qwen/Qwen3-0.6B` or `Qwen/Qwen3-4B`) on `--device cuda` or `--device cpu`.
+- `pdm run test-refsol --week 4 --day <1..9>` and `tests_refsol/test_week_4_starter_sync.py` run without MLX or model downloads.
+
+The original Apple CLI remains in `scripts/main_mlx.py`. Preserved `*_mlx.py` modules support that historical backend.
